@@ -1,21 +1,25 @@
-# Loon WiFi 定时保活助手
+# Loon WiFi 定时保活助手 (v2)
 
-用于在公司深信服等易空闲超时的 WiFi 环境下，通过 Loon 后台定时发送极轻量的 **DIRECT 直连** HTTP 请求保持会话活跃，并在检测到断网或被重定向回认证页时弹出系统通知。
+适用于 **Loon iOS / iPadOS / macOS (Build 983+)**。在公司深信服等易空闲超时的 WiFi 环境下，通过定时 + 切网触发轻量直连/双路径 HTTP 保活，防止认证超时掉线；并在检测到 301/302 重定向或 HTTP 200 认证页劫持时弹窗提醒（点击通知直达认证页）。
 
 ## 插件订阅链接（Raw）
 - 插件：https://raw.githubusercontent.com/delete222/seat-tool/main/loon/wifi-keepalive/wifi_keepalive.lpx
 - 脚本：https://raw.githubusercontent.com/delete222/seat-tool/main/loon/wifi-keepalive/wifi_keepalive.js
 
 ## 可配置参数（在 Loon 插件详情页直接修改）
-| 参数 | 默认值 | 说明 |
-| --- | --- | --- |
-| 目标 WiFi (SSID) | 留空 | 填公司 WiFi 名称，多个用英文逗号分隔；留空则在任意网络下都会执行 |
-| 检测周期 (Cron) | `*/5 * * * *` | 默认每 5 分钟执行一次 |
-| 保活检测地址 | `http://captive.apple.com/hotspot-detect.html` | 强制走 `DIRECT` 直连，体积极小且可精准识别认证页劫持 |
-| 掉线弹窗提醒 | 开启 | 断网或被重定向回认证页时弹出通知 |
-| 恢复弹窗提醒 | 开启 | 从掉线状态恢复后弹出通知 |
-| 重复提醒间隔 (分钟) | `15` | 持续掉线时不刷屏；填 `0` 表示仅首次掉线提醒一次 |
+| 参数 | 控件 | 可选值（加粗为默认） | 说明 |
+| --- | --- | --- | --- |
+| 目标 WiFi (SSID) | 输入框 | 留空 | 公司 WiFi 名，多个用逗号/分号分隔；留空=任意 WiFi/有线网络执行（iPhone 蜂窝自动跳过） |
+| 保活发包模式 (`mode`) | 下拉 | **`standard`** / `lite` / `burst` / `custom` | `standard`: 204 探针 + 国内 HTTPS HEAD 双检；`lite`: 极简单包；`burst`: 多包 (~20-40KB)；`custom`: 仅请求自定义地址 |
+| 检测周期 (`cron`) | 下拉 | **`*/5 * * * *`** / `*/3` / `*/2` / `*/10` / `*/15` | Mac 推荐 `*/3 * * * *`，iPhone 推荐 `*/5 * * * *` |
+| 发包路径 (`route`) | 下拉 | **`DIRECT`** / `BOTH` / `AUTO` | `DIRECT`: 纯直连；`BOTH`: 直连刷深信服 + 代理发 204 防 VPN 假死（Mac 推荐）；`AUTO`: 跟随规则 |
+| 通知模式 (`notifyMode`) | 下拉 | **`smart`** / `drop_only` / `silent` / `verbose` | `smart`: 掉线+15分钟冷却+恢复提醒；`drop_only`: 仅首次掉线；`silent`: 静默；`verbose`: 每次执行均弹窗（现场实测用） |
+| 切网/重连立即检测 | 开关 | **`true`** / `false` | 刚连上 WiFi 或亮屏重连延迟 2.5 秒立即检测（带 25 秒防抖） |
+| 兜底认证页地址 (`portalUrl`) | 输入框 | `http://2.2.2.2/ac_portal/...` | 掉线点击通知时若未抓到动态跳转地址，则直接打开此认证页 |
+| 自定义检测/心跳地址 | 输入框 | 留空 | 可填公司内网探测页或深信服心跳 URL |
 
-## macOS 使用注意事项
-1. **防止离开工位休眠**：去 `系统设置 -> 电池 -> 选项`，开启「显示器关闭时防止接通电源自动进入睡眠」，离开时锁屏不合盖，定时任务才会持续执行。
-2. **SSID 读取权限**：macOS 读取当前 WiFi 名称需要定位权限。如果填了 SSID 后日志提示读取不到 SSID，请去 `系统设置 -> 隐私与安全性 -> 定位服务` 中给 Loon 开启权限，或者直接将插件里的 SSID 留空。
+> 插件内置了 `bypass-tun = 2.2.2.2/32`、`skip-proxy = 2.2.2.2` 和 `IP-CIDR,2.2.2.2/32,DIRECT,no-resolve`，**开着 Loon 也能直接打开 `2.2.2.2` 深信服认证页**，且不会误把认证页心跳劫持进代理节点。
+
+## 推荐配置
+- **Mac 端**：`mode = standard`（若仍掉升 `burst`）、`cron = */3 * * * *`、`route = BOTH`、`notifyMode = smart`，开启系统「电池 → 选项 → 显示器关闭时防止接通电源自动进入睡眠」，离开锁屏不合盖。
+- **iPhone 端**：`mode = standard`（稳住可降 `lite`）、`cron = */5 * * * *`、`route = DIRECT`、`notifyMode = smart`、`triggerOnChange = true`，并在「设置 → 隐私与安全性 → 定位服务 → Loon」开启「始终 + 精确位置」。
