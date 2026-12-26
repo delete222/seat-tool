@@ -14,11 +14,16 @@
 
 const STORE_KEY = "loon_wifi_keepalive_state_v2";
 const PRIMARY_PROBE_URL = "http://connect.rom.miui.com/generate_204";
-const REFRESH_HTTPS_URL = "https://www.baidu.com/robots.txt";
-const BURST_URLS = [
-  "https://www.baidu.com/robots.txt",
-  "https://www.baidu.com/favicon.ico",
-  "https://mat1.gtimg.com/qqcdn/xw/favicon.ico",
+const REFRESH_HTTPS_POOL = [
+  { name: "baidu", url: "https://www.baidu.com/robots.txt" },
+  { name: "aliyun", url: "https://www.aliyun.com/robots.txt" },
+  { name: "qcloud", url: "https://cloud.tencent.com/robots.txt" },
+  { name: "bing", url: "https://cn.bing.com/robots.txt" },
+  { name: "huawei", url: "https://www.huawei.com/robots.txt" },
+];
+const BURST_STATIC_URLS = [
+  { name: "baidu-ico", url: "https://www.baidu.com/favicon.ico" },
+  { name: "qq-ico", url: "https://mat1.gtimg.com/qqcdn/xw/favicon.ico" },
 ];
 const PROXY_PROBE_URL = "https://cp.cloudflare.com/generate_204";
 const DEFAULT_PORTAL_URL =
@@ -445,6 +450,10 @@ function sendHttp(rawUrl, forceDirect, timeoutMs, cb) {
   }
 }
 
+function pickRandom(list) {
+  return list[Math.floor(Math.random() * list.length)];
+}
+
 function runParallel(tasks, onComplete) {
   if (!tasks.length) return onComplete([]);
   const results = new Array(tasks.length);
@@ -587,6 +596,7 @@ function runParallel(tasks, onComplete) {
           updatedAt: prev.updatedAt || now,
         });
 
+        const probeStartedAt = Date.now();
         const forceDirectPrimary = args.route === "DIRECT" || args.route === "BOTH";
         const primaryUrl = args.customUrl || PRIMARY_PROBE_URL;
 
@@ -604,17 +614,25 @@ function runParallel(tasks, onComplete) {
             const followUpTasks = [];
             if (result.ok) {
               if (args.mode === "standard") {
+                const picked = pickRandom(REFRESH_HTTPS_POOL);
                 followUpTasks.push({
-                  label: "HTTPS续活",
-                  url: REFRESH_HTTPS_URL,
+                  label: `HTTPS续活(${picked.name})`,
+                  url: picked.url,
                   forceDirect: forceDirectPrimary,
                   isDirectBusiness: forceDirectPrimary,
                 });
               } else if (args.mode === "burst") {
-                BURST_URLS.forEach((u, i) => {
+                const picked = pickRandom(REFRESH_HTTPS_POOL);
+                followUpTasks.push({
+                  label: `文本(${picked.name})`,
+                  url: picked.url,
+                  forceDirect: forceDirectPrimary,
+                  isDirectBusiness: forceDirectPrimary,
+                });
+                BURST_STATIC_URLS.forEach((item) => {
                   followUpTasks.push({
-                    label: `多包${i + 1}`,
-                    url: u,
+                    label: item.name,
+                    url: item.url,
                     forceDirect: forceDirectPrimary,
                     isDirectBusiness: forceDirectPrimary,
                   });
@@ -633,7 +651,7 @@ function runParallel(tasks, onComplete) {
 
             runParallel(followUpTasks, (extraResults) => {
               const finishTime = Date.now();
-              const elapsedMs = finishTime - startedAt;
+              const elapsedMs = finishTime - probeStartedAt;
 
               // 白名单盲区校验：若主 204 放行，但直连业务 HTTPS 全部失败，仍判为掉线！
               const directBizTasks = extraResults.filter((r) => r.isDirectBusiness);
