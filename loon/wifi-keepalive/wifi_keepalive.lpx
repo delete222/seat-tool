@@ -1,23 +1,26 @@
 #!name = WiFi 定时保活助手
-#!desc = 在指定 WiFi (SSID) 下定时及切网触发直连/双路径轻量保活，防深信服等认证超时掉线；自带 2.2.2.2 认证页直连放行，支持 4 种发包模式、3 种路由策略与 4 种通知模式
+#!desc = 在指定 WiFi (SSID) 下定时及切网触发直连/双路径轻量保活，防深信服等认证超时掉线；自带 2.2.2.2 认证页直连放行与本地 DNS 探针，支持 4 种发包模式、3 种路由策略与 4 种通知模式
 #!author = Antigravity
 #!homepage = https://github.com/delete222/seat-tool/tree/main/loon/wifi-keepalive
 #!system = iOS,iPadOS,macOS
 #!date = 2026-12-27
 
 [Argument]
-ssid = input,"",type=string,tag=目标 WiFi (SSID),desc=填公司 WiFi 名称，多个用英文逗号或分号分隔；留空表示任意 WiFi/有线网络均执行（iPhone 蜂窝网络自动跳过）
-mode = select,"standard","lite","burst","custom",type=string,tag=保活发包模式,desc=standard: 204探针+国内HTTPS双检(推荐); lite: 极简单包省电; burst: 强力多包防流量阈值; custom: 仅请求自定义地址
+ssid = input,"",type=string,tag=目标 WiFi (SSID),desc=填公司 WiFi 名称，多个用英文逗号或分号分隔；iPhone 强烈建议填写具体 SSID（留空在 5G 下也会执行），Mac 若无法读 SSID 可留空
+mode = select,"standard","lite","burst","custom",type=string,tag=保活发包模式,desc=standard: 204探针+国内HTTPS文本双检(推荐); lite: 极简单包省电; burst: 并发多包(~23KB)防流量阈值; custom: 仅请求自定义地址
 cron = select,"*/5 * * * *","*/3 * * * *","*/2 * * * *","*/10 * * * *","*/15 * * * *",type=string,tag=检测周期 (Cron),desc=Mac 推荐每 3 分钟，iPhone 推荐每 5 分钟
 route = select,"DIRECT","BOTH","AUTO",type=string,tag=发包路径,desc=DIRECT: 强制直连刷深信服计时; BOTH: 直连+代理双路径防VPN假死(Mac推荐); AUTO: 跟随Loon分流规则
 notifyMode = select,"smart","drop_only","silent","verbose",type=string,tag=通知模式,desc=smart: 掉线+15分钟冷却+恢复提醒; drop_only: 仅首次掉线; silent: 静默; verbose: 每次执行均弹窗(现场实测用)
-triggerOnChange = switch,true,type=boolean,tag=切网/重连立即检测,desc=刚连上 WiFi 或亮屏重连时延迟 2.5 秒立即检测（带 25 秒防抖）
-portalUrl = input,"http://2.2.2.2/ac_portal/addisclaimer/pc.html?template=addisclaimer&tabs=sms&vlanid=0",type=string,tag=兜底认证页地址,desc=掉线点击通知时若未抓到动态跳转地址，则直接打开此认证页
+triggerOnChange = switch,true,type=boolean,tag=切网/重连立即检测,desc=刚连上 WiFi 或亮屏重连时延迟 3 秒后立即检测（带 25 秒互斥防抖）
+portalUrl = input,"http://2.2.2.2/ac_portal/addisclaimer/pc.html?template=addisclaimer&tabs=sms&vlanid=0",type=string,tag=兜底认证页地址,desc=掉线点击通知时若未抓到动态跳转地址，则直接打开此认证页（留空也内置此默认地址）
 customUrl = input,"",type=string,tag=自定义检测/心跳地址,desc=可选；填公司内网页或抓包拿到的深信服心跳 URL（custom 模式专属，或在其余模式中替代主探针）
 
 [General]
 bypass-tun = 2.2.2.2/32
 skip-proxy = 2.2.2.2
+
+[Host]
+connect.rom.miui.com = server:system
 
 [Rule]
 IP-CIDR,2.2.2.2/32,DIRECT,no-resolve
