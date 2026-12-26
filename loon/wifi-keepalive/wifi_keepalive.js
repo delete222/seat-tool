@@ -133,9 +133,13 @@ function saveState(state) {
   }
 }
 
-function sendNotification(title, subtitle, body) {
+function sendNotification(title, subtitle, body, attach) {
   if (typeof $notification !== "undefined" && typeof $notification.post === "function") {
-    $notification.post(title, subtitle, body);
+    if (attach) {
+      $notification.post(title, subtitle, body, attach);
+    } else {
+      $notification.post(title, subtitle, body);
+    }
   }
 }
 
@@ -162,8 +166,10 @@ function evaluateResponse(checkUrl, error, response, data) {
   const location = getHeaderCaseInsensitive(response && response.headers, "location");
 
   if (status >= 300 && status < 400) {
+    const redirectUrl = /^https?:\/\//i.test(location) ? location : "";
     return {
       ok: false,
+      redirectUrl,
       reason: location
         ? `检测到认证重定向（HTTP ${status} -> ${location}）`
         : `检测到认证重定向（HTTP ${status}）`,
@@ -258,11 +264,11 @@ function evaluateResponse(checkUrl, error, response, data) {
 
       let nextLastNotifyAt = Number(prev.lastNotifyAt || 0);
       if (args.notify && (isFirstDrop || cooldownPassed)) {
-        sendNotification(
-          "WiFi 认证可能已掉线",
-          ssidLabel,
-          `${result.reason}，请重新打开认证页面登录。`
-        );
+        const attach = result.redirectUrl ? { openUrl: result.redirectUrl } : undefined;
+        const tip = result.redirectUrl
+          ? `${result.reason}，点击通知可直接打开认证页登录。`
+          : `${result.reason}，请重新打开认证页面登录。`;
+        sendNotification("WiFi 认证可能已掉线", ssidLabel, tip, attach);
         nextLastNotifyAt = now;
       }
 
