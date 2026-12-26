@@ -1,0 +1,16 @@
+#!name = WiFi 定时保活助手
+#!desc = 在指定 WiFi (SSID) 下定时发送轻量直连 HTTP 请求以防认证超时掉线，检测到断网或被重定向回认证页时弹窗提醒
+#!author = Antigravity
+#!homepage = https://github.com/delete222/seat-tool/tree/main/loon/wifi-keepalive
+#!system = iOS,iPadOS,macOS
+
+[Argument]
+ssid = input,"",type=string,tag=目标 WiFi (SSID),desc=填写公司 WiFi 名称，多个用英文逗号分隔；留空表示任意网络下均执行
+cron = input,"*/5 * * * *",type=string,tag=检测周期 (Cron),desc=默认每 5 分钟执行一次，可按需修改
+url = input,"http://captive.apple.com/hotspot-detect.html",type=string,tag=保活检测地址,desc=默认使用苹果极简连通检测页，强制走 DIRECT 直连
+notify = switch,true,type=boolean,tag=掉线弹窗提醒,desc=检测到断网或被重定向至认证页时弹出系统通知
+notifyRecover = switch,true,type=boolean,tag=恢复弹窗提醒,desc=网络从掉线状态恢复正常时弹出系统通知
+notifyCooldown = input,15,type=number,tag=重复提醒间隔 (分钟),desc=持续掉线时每隔多少分钟再次提醒；填 0 表示仅首次掉线提醒一次
+
+[Script]
+cron {cron} script-path=https://raw.githubusercontent.com/delete222/seat-tool/main/loon/wifi-keepalive/wifi_keepalive.js, tag=WiFi保活检测, timeout=15, argument=[{ssid},{url},{notify},{notifyRecover},{notifyCooldown}]
