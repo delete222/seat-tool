@@ -12,6 +12,7 @@ cron = select,"*/5 * * * *","*/3 * * * *","*/2 * * * *","*/10 * * * *","*/15 * *
 route = select,"DIRECT","BOTH","AUTO",type=string,tag=发包路径,desc=DIRECT: 强制直连刷深信服计时; BOTH: 直连+代理双路径防VPN假死(Mac推荐); AUTO: 跟随Loon分流规则
 notifyMode = select,"smart","drop_only","silent","verbose",type=string,tag=通知模式,desc=smart: 掉线+15分钟冷却+恢复提醒; drop_only: 仅首次掉线; silent: 静默; verbose: 每次执行均弹窗(现场实测用)
 triggerOnChange = switch,true,type=boolean,tag=切网/重连立即检测,desc=刚连上 WiFi 或亮屏重连时延迟 3 秒后立即检测（带 25 秒互斥防抖）
+dailyReport = switch,false,type=boolean,tag=工作日20点自动推日报,desc=关闭时仅手动点击「查看WiFi保活日报」脚本触发；开启后工作日 20:00 自动弹窗汇总
 portalUrl = input,"http://2.2.2.2/ac_portal/addisclaimer/pc.html?template=addisclaimer&tabs=sms&vlanid=0",type=string,tag=兜底认证页地址,desc=掉线点击通知时若未抓到动态跳转地址，则直接打开此认证页（留空也内置此默认地址）
 customUrl = input,"",type=string,tag=自定义检测/心跳地址,desc=可选；填公司内网页或抓包拿到的深信服心跳 URL（custom 模式专属，或在其余模式中替代主探针）
 
@@ -28,4 +29,4 @@ IP-CIDR,2.2.2.2/32,DIRECT,no-resolve
 [Script]
 cron ${cron} then script("https://raw.githubusercontent.com/delete222/seat-tool/main/loon/wifi-keepalive/wifi_keepalive.js", {${ssid}, ${mode}, ${cron}, ${route}, ${notifyMode}, ${triggerOnChange}, ${portalUrl}, ${customUrl}}) with tag="WiFi定时保活", timeout=20
 network-changed then script("https://raw.githubusercontent.com/delete222/seat-tool/main/loon/wifi-keepalive/wifi_keepalive.js", {${ssid}, ${mode}, ${cron}, ${route}, ${notifyMode}, ${triggerOnChange}, ${portalUrl}, ${customUrl}}) with enable=${triggerOnChange}, tag="WiFi切网检测", timeout=20
-generic then script("https://raw.githubusercontent.com/delete222/seat-tool/main/loon/wifi-keepalive/wifi_keepalive.js", {${ssid}}) with tag="查看WiFi保活日报", img_url="chart.bar.doc.horizontal.system", timeout=10
+cron "0 20 * * 1-5" then script("https://raw.githubusercontent.com/delete222/seat-tool/main/loon/wifi-keepalive/wifi_keepalive.js", {${ssid}}) with enable=${dailyReport}, tag="查看WiFi保活日报", timeout=10
