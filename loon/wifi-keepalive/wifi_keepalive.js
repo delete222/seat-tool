@@ -314,6 +314,69 @@ function recordDailyStats({ ts, ssid, isNetworkChanged, ok, retried, elapsedMs, 
   }
 }
 
+function showDailyReport(args) {
+  const now = Date.now();
+  const todayKey = formatDateKey(now);
+  const currentSsid = getCurrentSsid();
+  const state = loadState();
+
+  let stats = null;
+  try {
+    if (typeof $persistentStore !== "undefined" && typeof $persistentStore.read === "function") {
+      const raw = $persistentStore.read(STATS_KEY);
+      if (raw) stats = JSON.parse(raw);
+    }
+  } catch (_) {
+    stats = null;
+  }
+
+  const statusMap = { online: "在线", offline: "掉线", unknown: "未知" };
+  const stateStatus = statusMap[state.status] || "未知";
+  const stateLastStr = state.lastRunAt ? formatTimeStr(Number(state.lastRunAt)) : "-";
+
+  if (!stats || typeof stats !== "object" || !stats.date) {
+    const title = `WiFi 保活日报 (${todayKey})`;
+    const sub = `当前 WiFi: ${currentSsid || "未连接/未授权"} | 上次状态: ${stateStatus}`;
+    const body = state.lastRunAt
+      ? `今日尚无新统计记录（上次执行：${state.ssid || "未知"} ${stateLastStr}，状态 ${stateStatus}）。等命中目标 WiFi「${args.ssid || "任意"}」后会自动开始统计。`
+      : `暂无保活统计记录，等命中目标 WiFi「${args.ssid || "任意"}」触发执行后会自动累计。`;
+    console.log(`[WiFi保活日报]\n${title}\n${sub}\n${body}`);
+    sendNotification(title, sub, body);
+    return { title, sub, body };
+  }
+
+  const isToday = stats.date === todayKey;
+  const display = stats;
+  const ssidLabel = display.ssid || state.ssid || args.ssid || "未知 WiFi";
+  const rate = display.total > 0 ? `${Math.round((display.ok / display.total) * 100)}%` : "-";
+  const title = isToday ? `WiFi 保活日报 (${display.date})` : `WiFi 保活日报 (最近: ${display.date})`;
+  const sub = `${ssidLabel} | 在线率 ${rate} | 均耗 ${display.avgMs || 0}ms`;
+
+  const lines = [
+    `触发 ${display.total} 次（定时 ${display.cronRuns || 0} / 切网 ${display.netChangeRuns || 0}）`,
+    `成功 ${display.ok} 次 | 掉线 ${display.drop} 次 | 重试救回 ${display.retryRecovered || 0} 次`,
+    `时段：${display.firstRun || "-"} ~ ${display.lastRun || "-"}（当前状态：${stateStatus}）`,
+  ];
+
+  if (Array.isArray(display.recentDrops) && display.recentDrops.length > 0) {
+    const dropSummary = display.recentDrops
+      .slice(-3)
+      .map((d) => `${d.t} ${d.r}`)
+      .join("；");
+    lines.push(`最近掉线：${dropSummary}`);
+  }
+
+  if (isToday && display.prevDay && display.prevDay.date) {
+    const p = display.prevDay;
+    lines.push(`昨日(${p.date})：${p.ok}/${p.total} 次成功，掉线 ${p.drop} 次`);
+  }
+
+  const body = lines.join("\n");
+  console.log(`[WiFi保活日报]\n${title}\n${sub}\n${body}`);
+  sendNotification(title, sub, body);
+  return { title, sub, body };
+}
+
 function sendNotification(title, subtitle, body, attach) {
   if (typeof $notification === "undefined" || typeof $notification.post !== "function") return;
   try {
@@ -629,6 +692,10 @@ function runParallel(tasks, onComplete) {
 
     const args = parseArgs();
     const scriptName = typeof $script !== "undefined" && $script && $script.name ? String($script.name) : "";
+    if (scriptName.includes("日报")) {
+      showDailyReport(args);
+      return finish();
+    }
     const isNetworkChanged = scriptName.includes("切网");
     const triggerLabel = isNetworkChanged ? "切网" : "定时";
 
