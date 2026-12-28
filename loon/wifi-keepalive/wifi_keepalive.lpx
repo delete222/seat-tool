@@ -1,9 +1,9 @@
 #!name = WiFi 定时保活助手
-#!desc = 在指定 WiFi (SSID) 下定时及切网触发直连/双路径轻量保活，防深信服等认证超时掉线；自带 2.2.2.2 认证页直连放行与本地 DNS 探针，支持 4 种发包模式、3 种路由策略与 4 种通知模式
+#!desc = 在指定 WiFi (SSID) 下定时及切网触发直连/双路径轻量保活，防深信服等认证超时掉线；自带 2.2.2.2 认证页直连放行、本地 DNS 探针与一键日报
 #!author = Antigravity
 #!homepage = https://github.com/delete222/seat-tool/tree/main/loon/wifi-keepalive
 #!system = iOS,iPadOS,macOS
-#!date = 2026-12-27
+#!date = 2026-12-28
 
 [Argument]
 ssid = input,"",type=string,tag=目标 WiFi (SSID),desc=填公司 WiFi 名称，多个用英文逗号或分号分隔；iPhone 强烈建议填写具体 SSID（留空在 5G 下也会执行），Mac 若无法读 SSID 可留空
@@ -28,3 +28,4 @@ IP-CIDR,2.2.2.2/32,DIRECT,no-resolve
 [Script]
 cron ${cron} then script("https://raw.githubusercontent.com/delete222/seat-tool/main/loon/wifi-keepalive/wifi_keepalive.js", {${ssid}, ${mode}, ${cron}, ${route}, ${notifyMode}, ${triggerOnChange}, ${portalUrl}, ${customUrl}}) with tag="WiFi定时保活", timeout=20
 network-changed then script("https://raw.githubusercontent.com/delete222/seat-tool/main/loon/wifi-keepalive/wifi_keepalive.js", {${ssid}, ${mode}, ${cron}, ${route}, ${notifyMode}, ${triggerOnChange}, ${portalUrl}, ${customUrl}}) with enable=${triggerOnChange}, tag="WiFi切网检测", timeout=20
+generic then script("https://raw.githubusercontent.com/delete222/seat-tool/main/loon/wifi-keepalive/wifi_keepalive.js", {${ssid}}) with tag="查看WiFi保活日报", img_url="chart.bar.doc.horizontal.system", timeout=10
