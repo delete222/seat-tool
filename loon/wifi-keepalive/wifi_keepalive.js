@@ -13,6 +13,8 @@
  */
 
 const STORE_KEY = "loon_wifi_keepalive_state_v2";
+const STATS_KEY = "loon_wifi_keepalive_stats_v1";
+const MAX_RECENT_DROPS = 8;
 const PRIMARY_PROBE_URL = "http://connect.rom.miui.com/generate_204";
 const REFRESH_HTTPS_POOL = [
   { name: "baidu", url: "https://www.baidu.com/robots.txt" },
@@ -200,6 +202,115 @@ function saveState(state) {
     }
   } catch (e) {
     console.log(`[WiFi保活] 保存状态失败: ${e}`);
+  }
+}
+
+function pad2(n) {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function formatDateKey(ts) {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function formatTimeStr(ts) {
+  const d = new Date(ts);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+function recordDailyStats({ ts, ssid, isNetworkChanged, ok, retried, elapsedMs, reason }) {
+  try {
+    if (
+      typeof $persistentStore === "undefined" ||
+      typeof $persistentStore.read !== "function" ||
+      typeof $persistentStore.write !== "function"
+    ) {
+      return;
+    }
+
+    const todayKey = formatDateKey(ts);
+    const timeStr = formatTimeStr(ts);
+    let stats = null;
+
+    try {
+      const raw = $persistentStore.read(STATS_KEY);
+      if (raw) stats = JSON.parse(raw);
+    } catch (_) {
+      stats = null;
+    }
+
+    if (!stats || typeof stats !== "object" || stats.date !== todayKey) {
+      const prevDay =
+        stats && typeof stats === "object" && stats.date
+          ? {
+              date: stats.date,
+              ssid: stats.ssid || "",
+              total: Number(stats.total || 0),
+              ok: Number(stats.ok || 0),
+              drop: Number(stats.drop || 0),
+              retryRecovered: Number(stats.retryRecovered || 0),
+              firstRun: stats.firstRun || "",
+              lastRun: stats.lastRun || "",
+              avgMs: Number(stats.avgMs || 0),
+              recentDrops: Array.isArray(stats.recentDrops) ? stats.recentDrops.slice(-MAX_RECENT_DROPS) : [],
+            }
+          : null;
+
+      stats = {
+        date: todayKey,
+        ssid: ssid || "",
+        total: 0,
+        ok: 0,
+        drop: 0,
+        cronRuns: 0,
+        netChangeRuns: 0,
+        retryRecovered: 0,
+        firstRun: timeStr,
+        lastRun: timeStr,
+        avgMs: 0,
+        recentDrops: [],
+        prevDay,
+      };
+    }
+
+    const prevTotal = Number(stats.total || 0);
+    const nextTotal = prevTotal + 1;
+    const prevAvg = Number(stats.avgMs || 0);
+    const safeElapsed = Number.isFinite(elapsedMs) && elapsedMs >= 0 ? elapsedMs : 0;
+
+    stats.total = nextTotal;
+    stats.avgMs = Math.round((prevAvg * prevTotal + safeElapsed) / nextTotal);
+    stats.lastRun = timeStr;
+    if (!stats.firstRun) stats.firstRun = timeStr;
+    if (ssid) stats.ssid = ssid;
+    if (isNetworkChanged) {
+      stats.netChangeRuns = Number(stats.netChangeRuns || 0) + 1;
+    } else {
+      stats.cronRuns = Number(stats.cronRuns || 0) + 1;
+    }
+
+    if (ok) {
+      stats.ok = Number(stats.ok || 0) + 1;
+      if (retried) {
+        stats.retryRecovered = Number(stats.retryRecovered || 0) + 1;
+      }
+    } else {
+      stats.drop = Number(stats.drop || 0) + 1;
+      if (!Array.isArray(stats.recentDrops)) stats.recentDrops = [];
+      stats.recentDrops.push({
+        t: timeStr,
+        s: ssid || "",
+        r: String(reason || "").slice(0, 60),
+      });
+      if (stats.recentDrops.length > MAX_RECENT_DROPS) {
+        stats.recentDrops = stats.recentDrops.slice(-MAX_RECENT_DROPS);
+      }
+    }
+
+    $persistentStore.write(JSON.stringify(stats), STATS_KEY);
+  } catch (e) {
+    console.log(`[WiFi保活] 写入统计失败: ${e}`);
   }
 }
 
@@ -737,6 +848,16 @@ function runParallel(tasks, onComplete) {
                   updatedAt: finishTime,
                 });
               }
+
+              recordDailyStats({
+                ts: finishTime,
+                ssid: currentSsid,
+                isNetworkChanged,
+                ok: finalOk,
+                retried: attempt > 1,
+                elapsedMs,
+                reason: finalReason,
+              });
 
               finish();
             });
