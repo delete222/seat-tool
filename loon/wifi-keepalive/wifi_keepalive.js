@@ -301,7 +301,7 @@ function recordDailyStats({ ts, ssid, isNetworkChanged, ok, retried, elapsedMs, 
       stats.recentDrops.push({
         t: timeStr,
         s: ssid || "",
-        r: String(reason || "").slice(0, 60),
+        r: String(reason || "").slice(0, 100),
       });
       if (stats.recentDrops.length > MAX_RECENT_DROPS) {
         stats.recentDrops = stats.recentDrops.slice(-MAX_RECENT_DROPS);
@@ -485,6 +485,19 @@ function extractHtmlPortalRedirect(baseUrl, html) {
   return { detected: false, redirectUrl: "" };
 }
 
+function formatErrorSummary(error) {
+  const s = String(error || "").trim();
+  const domainMatch = s.match(/Error Domain=([^\s]+)\s+Code=(-?\d+)\s+"([^"]+)"/i);
+  if (domainMatch) {
+    return `${domainMatch[1]} ${domainMatch[2]}: ${domainMatch[3]}`;
+  }
+  const descMatch = s.match(/NSLocalizedDescription=([^}\n]+)/i);
+  if (descMatch) {
+    return descMatch[1].trim();
+  }
+  return s.replace(/^HTTPClient request failed with error:\s*/i, "").slice(0, 80);
+}
+
 function evaluateResponse(checkUrl, error, response, data) {
   if (error) {
     return {
@@ -492,7 +505,7 @@ function evaluateResponse(checkUrl, error, response, data) {
       retryable: true,
       redirectUrl: "",
       status: 0,
-      reason: `请求失败（${String(error)}）`,
+      reason: `请求失败（${formatErrorSummary(error)}）`,
     };
   }
 
@@ -789,9 +802,40 @@ function runParallel(tasks, onComplete) {
               return setTimeout(() => executeProbe(2), RETRY_DELAY_MS);
             }
 
+            // 跨园区/单域容错：非 custom 模式下，若主探针仅因网络/DNS 失败（非明确 302/劫持），
+            // 交叉直连测一次随机国内 HTTPS 站；若直连 HTTPS 正常 200，说明网络在线，避免误报！
+            if (!result.ok && result.retryable && !args.customUrl && args.mode !== "custom") {
+              const backup = pickRandom(REFRESH_HTTPS_POOL);
+              return sendHttp(backup.url, forceDirectPrimary, FOLLOWUP_TIMEOUT_MS, (bErr, bResp, bData) => {
+                const bEval = evaluateResponse(backup.url, bErr, bResp, bData);
+                if (bEval.ok) {
+                  console.log(
+                    `[WiFi保活] 主探针异常（${result.reason}），但直连交叉校验(${backup.name})正常 ${bEval.reason}，判定在线`
+                  );
+                  return continueAfterPrimary(
+                    {
+                      ok: true,
+                      retryable: false,
+                      redirectUrl: "",
+                      status: bEval.status,
+                      reason: `主探针超时，交叉直连(${backup.name}) ${bEval.reason}`,
+                    },
+                    true,
+                    attempt
+                  );
+                }
+                return continueAfterPrimary(result, false, attempt);
+              });
+            }
+
+            continueAfterPrimary(result, false, attempt);
+          });
+        }
+
+        function continueAfterPrimary(result, alreadyRefreshedDirect, attempt) {
             const followUpTasks = [];
             if (result.ok) {
-              if (args.mode === "standard") {
+              if (args.mode === "standard" && !alreadyRefreshedDirect) {
                 const picked = pickRandom(REFRESH_HTTPS_POOL);
                 followUpTasks.push({
                   label: `HTTPS续活(${picked.name})`,
@@ -800,13 +844,15 @@ function runParallel(tasks, onComplete) {
                   isDirectBusiness: forceDirectPrimary,
                 });
               } else if (args.mode === "burst") {
-                const picked = pickRandom(REFRESH_HTTPS_POOL);
-                followUpTasks.push({
-                  label: `文本(${picked.name})`,
-                  url: picked.url,
-                  forceDirect: forceDirectPrimary,
-                  isDirectBusiness: forceDirectPrimary,
-                });
+                if (!alreadyRefreshedDirect) {
+                  const picked = pickRandom(REFRESH_HTTPS_POOL);
+                  followUpTasks.push({
+                    label: `文本(${picked.name})`,
+                    url: picked.url,
+                    forceDirect: forceDirectPrimary,
+                    isDirectBusiness: forceDirectPrimary,
+                  });
+                }
                 BURST_STATIC_URLS.forEach((item) => {
                   followUpTasks.push({
                     label: item.name,
@@ -921,14 +967,13 @@ function runParallel(tasks, onComplete) {
                 ssid: currentSsid,
                 isNetworkChanged,
                 ok: finalOk,
-                retried: attempt > 1,
+                retried: attempt > 1 || alreadyRefreshedDirect,
                 elapsedMs,
                 reason: finalReason,
               });
 
               finish();
             });
-          });
         }
 
         executeProbe(1);
