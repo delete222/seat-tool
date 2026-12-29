@@ -1,9 +1,9 @@
 #!name = WiFi 定时保活助手
-#!desc = 在指定 WiFi (SSID) 下定时及切网触发直连/双路径轻量保活，防深信服等认证超时掉线；自带 2.2.2.2 认证页直连放行、本地 DNS 探针与一键日报
+#!desc = 在指定 WiFi (SSID) 下定时及切网触发直连/双路径轻量保活，防深信服等认证超时掉线；自带 2.2.2.2 认证页直连放行、跨园区容错与一键日报
 #!author = Antigravity
 #!homepage = https://github.com/delete222/seat-tool/tree/main/loon/wifi-keepalive
 #!system = iOS,iPadOS,macOS
-#!date = 2026-12-28
+#!date = 2026-12-29
 
 [Argument]
 ssid = input,"",type=string,tag=目标 WiFi (SSID),desc=填公司 WiFi 名称，多个用英文逗号或分号分隔；iPhone 强烈建议填写具体 SSID（留空在 5G 下也会执行），Mac 若无法读 SSID 可留空
@@ -19,9 +19,6 @@ customUrl = input,"",type=string,tag=自定义检测/心跳地址,desc=可选；
 [General]
 bypass-tun = 2.2.2.2/32
 skip-proxy = 2.2.2.2
-
-[Host]
-connect.rom.miui.com = server:system
 
 [Rule]
 IP-CIDR,2.2.2.2/32,DIRECT,no-resolve
