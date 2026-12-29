@@ -1,21 +1,30 @@
 /**
- * Loon WiFi 定时保活助手 v2.1
+ * Loon WiFi 定时保活助手 v2.3（最终加固版）
  * 适用平台：Loon iOS / iPadOS / macOS (Build 983+)
  *
- * v2.1 专家评审加固点：
- * - 修复白名单假在线盲区：主 204 放行但直连国内 HTTPS 业务请求全失败时同样判定掉线
- * - 替换失效的 qq.com/favicon.ico，standard 改用真实文本 GET (baidu robots.txt 2.8KB)，burst 并发发 ~23KB
- * - 修复 network-changed 延迟顺序（先等 3s 再读 SSID）与 cron/切网并发互斥锁（防重弹）
- * - 压缩单次超时并改为并发 follow-up，最坏总耗时远低于 18s 兜底，杜绝掉线静默被杀
- * - 去掉 ?_ts= 明文指纹拼接 + 增加 1~4s 随机抖动，日志更自然且不破坏带签名的自定义 URL
- * - 修复 HTML 劫持误报（限制门户特征/体积）、&amp; 反转义、相对路径不再污染 2.2.2.2 兜底
- * - 禁用 auto-cookie 防垃圾 Cookie 堆积，正确统计 Uint8Array / Content-Length 体积
+ * v2.3 架构定型特性：
+ * 1. 并发双探针 + 双域严格文本校验：
+ *    - 主探针（MIUI HTTP-80 204）遇网络/DNS 波动，800ms 后不再死磕同一域名，
+ *      而是并发打「华为 HTTP-80 204（抓分园区动态 302）」+「2 个不同大厂 HTTPS robots.txt（严格 text/plain 非 HTML 校验）」。
+ *    - 最坏全链路耗时压至 ~12.8s，远低于 20s 兜底与 25s Loon 超时，彻底杜绝强杀静默。
+ * 2. 锁归属令牌 + 超时闭环：
+ *    - 仅释放自己持有的 inFlightAt 锁；硬超时兜底自动清锁、落盘掉线状态与统计。
+ *    - 规避 Loon 不可靠 clearTimeout 导致的幽灵定时器；所有异步回调均接入致命异常保护。
+ * 3. 多园区/移动实战状态机：
+ *    - 结算前二次校验实时 SSID，飞行中走离 WiFi 自动放弃，零离网误报。
+ *    - 切回 5G 时清理陈旧 offline 状态；offline 态豁免切网 25s 防抖，认证后秒级验证恢复。
+ *    - 显式识别深信服 443 TLS 证书劫持、301/302、HTML 跳转、白名单盲区（双域确认防单站误报）。
+ * 4. 诊断级日报（$persistentStore）：
+ *    - 正常均耗（剔除超时污染）、掉线波次、原因分类（认证/TLS/DNS/业务/超时）、按小时分布、按 SSID 分布；
+ *    - 工作日 20:00 自动日报当日无触发时静默不打扰。
  */
 
 const STORE_KEY = "loon_wifi_keepalive_state_v2";
 const STATS_KEY = "loon_wifi_keepalive_stats_v1";
-const MAX_RECENT_DROPS = 8;
+const MAX_RECENT_DROPS = 12;
+
 const PRIMARY_PROBE_URL = "http://connect.rom.miui.com/generate_204";
+const BACKUP_HTTP_PROBE_URL = "http://connectivitycheck.platform.hicloud.com/generate_204";
 const REFRESH_HTTPS_POOL = [
   { name: "baidu", url: "https://www.baidu.com/robots.txt" },
   { name: "aliyun", url: "https://www.aliyun.com/robots.txt" },
@@ -31,15 +40,16 @@ const PROXY_PROBE_URL = "https://cp.cloudflare.com/generate_204";
 const DEFAULT_PORTAL_URL =
   "http://2.2.2.2/ac_portal/addisclaimer/pc.html?template=addisclaimer&tabs=sms&vlanid=0";
 
-const PRIMARY_TIMEOUT_MS = 4000;
-const FOLLOWUP_TIMEOUT_MS = 3500;
-const HARD_GUARD_MS = 18000;
+const PRIMARY_TIMEOUT_MS = 3000;
+const FALLBACK_TIMEOUT_MS = 3000;
+const FOLLOWUP_TIMEOUT_MS = 3000;
+const HARD_GUARD_MS = 20000;
 const NETWORK_CHANGE_DELAY_MS = 3000;
 const NETWORK_CHANGE_DEBOUNCE_MS = 25000;
-const INFLIGHT_LOCK_MS = 20000;
-const RETRY_DELAY_MS = 1500;
-const CRON_JITTER_MIN_MS = 1000;
-const CRON_JITTER_MAX_MS = 4000;
+const INFLIGHT_LOCK_MS = 22000;
+const RETRY_DELAY_MS = 800;
+const CRON_JITTER_MIN_MS = 500;
+const CRON_JITTER_MAX_MS = 2500;
 const NOTIFY_COOLDOWN_MS = 15 * 60 * 1000;
 const STATE_TTL_MS = 60 * 60 * 1000;
 
@@ -47,6 +57,8 @@ const BROWSER_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
 const PLACEHOLDER_RE = /^\$?\{[a-zA-Z0-9_]+\}$/;
 const INVALID_SSID_RE = /^(<(redacted|unknown\s*ssid)>|null|undefined)$/i;
+const TLS_ERR_RE = /(certificate|verify\s+server\s+cer|ssl|tls|untrusted|code=-120[0-6])/i;
+const DNS_ERR_RE = /(dns|timed?\s*out|timeout|code=100|nodename|resolve|host\s+not\s+found)/i;
 
 const VALID_MODES = ["standard", "lite", "burst", "custom"];
 const VALID_ROUTES = ["DIRECT", "BOTH", "AUTO"];
@@ -118,7 +130,7 @@ function parseArgs() {
         if (idx > 0) {
           const k = safeDecode(pair.slice(0, idx).trim());
           const v = safeDecode(pair.slice(idx + 1).trim());
-          obj[k] = v;
+          if (k in defaults) obj[k] = v;
         }
       });
       raw = obj;
@@ -219,7 +231,26 @@ function formatTimeStr(ts) {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
-function recordDailyStats({ ts, ssid, isNetworkChanged, ok, retried, elapsedMs, reason }) {
+function formatHourKey(ts) {
+  return pad2(new Date(ts).getHours());
+}
+
+function createEmptyCategories() {
+  return { portal: 0, tls: 0, dns: 0, biz: 0, guard: 0, other: 0 };
+}
+
+function recordDailyStats({
+  ts,
+  ssid,
+  isNetworkChanged,
+  ok,
+  isFirstDrop,
+  retryRecovered,
+  crossChecked,
+  dropCategory,
+  elapsedMs,
+  reason,
+}) {
   try {
     if (
       typeof $persistentStore === "undefined" ||
@@ -231,6 +262,8 @@ function recordDailyStats({ ts, ssid, isNetworkChanged, ok, retried, elapsedMs, 
 
     const todayKey = formatDateKey(ts);
     const timeStr = formatTimeStr(ts);
+    const hourKey = formatHourKey(ts);
+    const ssidKey = ssid || "未知WiFi";
     let stats = null;
 
     try {
@@ -249,11 +282,13 @@ function recordDailyStats({ ts, ssid, isNetworkChanged, ok, retried, elapsedMs, 
               total: Number(stats.total || 0),
               ok: Number(stats.ok || 0),
               drop: Number(stats.drop || 0),
-              retryRecovered: Number(stats.retryRecovered || 0),
+              dropEpisodes: Number(stats.dropEpisodes || 0),
+              okAvgMs:
+                Number(stats.ok || 0) > 0 && Number(stats.okMsSum || 0) > 0
+                  ? Math.round(Number(stats.okMsSum) / Number(stats.ok))
+                  : Number(stats.avgMs || 0),
               firstRun: stats.firstRun || "",
               lastRun: stats.lastRun || "",
-              avgMs: Number(stats.avgMs || 0),
-              recentDrops: Array.isArray(stats.recentDrops) ? stats.recentDrops.slice(-MAX_RECENT_DROPS) : [],
             }
           : null;
 
@@ -263,27 +298,36 @@ function recordDailyStats({ ts, ssid, isNetworkChanged, ok, retried, elapsedMs, 
         total: 0,
         ok: 0,
         drop: 0,
+        dropEpisodes: 0,
         cronRuns: 0,
         netChangeRuns: 0,
         retryRecovered: 0,
+        crossChecked: 0,
+        okMsSum: 0,
         firstRun: timeStr,
         lastRun: timeStr,
         avgMs: 0,
+        dropCategories: createEmptyCategories(),
+        dropHours: {},
+        bySsid: {},
         recentDrops: [],
         prevDay,
       };
     }
 
-    const prevTotal = Number(stats.total || 0);
-    const nextTotal = prevTotal + 1;
-    const prevAvg = Number(stats.avgMs || 0);
-    const safeElapsed = Number.isFinite(elapsedMs) && elapsedMs >= 0 ? elapsedMs : 0;
+    if (!stats.dropCategories || typeof stats.dropCategories !== "object") {
+      stats.dropCategories = createEmptyCategories();
+    }
+    if (!stats.dropHours || typeof stats.dropHours !== "object") stats.dropHours = {};
+    if (!stats.bySsid || typeof stats.bySsid !== "object") stats.bySsid = {};
+    if (!stats.bySsid[ssidKey]) stats.bySsid[ssidKey] = { ok: 0, drop: 0 };
 
-    stats.total = nextTotal;
-    stats.avgMs = Math.round((prevAvg * prevTotal + safeElapsed) / nextTotal);
+    const safeElapsed = Number.isFinite(elapsedMs) && elapsedMs >= 0 ? elapsedMs : 0;
+    stats.total = Number(stats.total || 0) + 1;
     stats.lastRun = timeStr;
     if (!stats.firstRun) stats.firstRun = timeStr;
     if (ssid) stats.ssid = ssid;
+
     if (isNetworkChanged) {
       stats.netChangeRuns = Number(stats.netChangeRuns || 0) + 1;
     } else {
@@ -292,16 +336,26 @@ function recordDailyStats({ ts, ssid, isNetworkChanged, ok, retried, elapsedMs, 
 
     if (ok) {
       stats.ok = Number(stats.ok || 0) + 1;
-      if (retried) {
-        stats.retryRecovered = Number(stats.retryRecovered || 0) + 1;
-      }
+      stats.okMsSum = Number(stats.okMsSum || 0) + safeElapsed;
+      stats.avgMs = Math.round(stats.okMsSum / stats.ok);
+      stats.bySsid[ssidKey].ok = Number(stats.bySsid[ssidKey].ok || 0) + 1;
+      if (retryRecovered) stats.retryRecovered = Number(stats.retryRecovered || 0) + 1;
+      if (crossChecked) stats.crossChecked = Number(stats.crossChecked || 0) + 1;
     } else {
       stats.drop = Number(stats.drop || 0) + 1;
+      if (isFirstDrop) stats.dropEpisodes = Number(stats.dropEpisodes || 0) + 1;
+      stats.bySsid[ssidKey].drop = Number(stats.bySsid[ssidKey].drop || 0) + 1;
+
+      const cat = dropCategory && dropCategory in stats.dropCategories ? dropCategory : "other";
+      stats.dropCategories[cat] = Number(stats.dropCategories[cat] || 0) + 1;
+      stats.dropHours[hourKey] = Number(stats.dropHours[hourKey] || 0) + 1;
+
       if (!Array.isArray(stats.recentDrops)) stats.recentDrops = [];
       stats.recentDrops.push({
         t: timeStr,
         s: ssid || "",
-        r: String(reason || "").slice(0, 100),
+        c: cat,
+        r: String(reason || "").slice(0, 80),
       });
       if (stats.recentDrops.length > MAX_RECENT_DROPS) {
         stats.recentDrops = stats.recentDrops.slice(-MAX_RECENT_DROPS);
@@ -316,7 +370,10 @@ function recordDailyStats({ ts, ssid, isNetworkChanged, ok, retried, elapsedMs, 
 
 function showDailyReport(args) {
   const now = Date.now();
+  const d = new Date(now);
   const todayKey = formatDateKey(now);
+  const isScheduledAutoPush = d.getHours() === 20 && d.getMinutes() === 0 && d.getSeconds() < 20;
+
   const currentSsid = getCurrentSsid();
   const state = loadState();
 
@@ -330,6 +387,14 @@ function showDailyReport(args) {
     stats = null;
   }
 
+  const isToday = Boolean(stats && typeof stats === "object" && stats.date === todayKey);
+
+  // 工作日 20:00 自动推日报时，如果今天根本没连公司 WiFi（0 记录），静默不打扰
+  if (isScheduledAutoPush && !isToday) {
+    console.log("[WiFi保活日报] 今日无触发记录，跳过 20:00 自动推送。");
+    return;
+  }
+
   const statusMap = { online: "在线", offline: "掉线", unknown: "未知" };
   const stateStatus = statusMap[state.status] || "未知";
   const stateLastStr = state.lastRunAt ? formatTimeStr(Number(state.lastRunAt)) : "-";
@@ -338,43 +403,86 @@ function showDailyReport(args) {
     const title = `WiFi 保活日报 (${todayKey})`;
     const sub = `当前 WiFi: ${currentSsid || "未连接/未授权"} | 上次状态: ${stateStatus}`;
     const body = state.lastRunAt
-      ? `今日尚无新统计记录（上次执行：${state.ssid || "未知"} ${stateLastStr}，状态 ${stateStatus}）。等命中目标 WiFi「${args.ssid || "任意"}」后会自动开始统计。`
-      : `暂无保活统计记录，等命中目标 WiFi「${args.ssid || "任意"}」触发执行后会自动累计。`;
+      ? `今日尚无新统计记录（上次执行：${state.ssid || "未知"} ${stateLastStr}，状态 ${stateStatus}）。`
+      : `暂无保活统计记录，命中目标 WiFi「${args.ssid || "任意"}」后会自动累计。`;
     console.log(`[WiFi保活日报]\n${title}\n${sub}\n${body}`);
     sendNotification(title, sub, body);
-    return { title, sub, body };
+    return;
   }
 
-  const isToday = stats.date === todayKey;
   const display = stats;
   const ssidLabel = display.ssid || state.ssid || args.ssid || "未知 WiFi";
   const rate = display.total > 0 ? `${Math.round((display.ok / display.total) * 100)}%` : "-";
+  const okAvgMs =
+    Number(display.ok || 0) > 0 && Number(display.okMsSum || 0) > 0
+      ? Math.round(Number(display.okMsSum) / Number(display.ok))
+      : Number(display.avgMs || 0);
+
   const title = isToday ? `WiFi 保活日报 (${display.date})` : `WiFi 保活日报 (最近: ${display.date})`;
-  const sub = `${ssidLabel} | 在线率 ${rate} | 均耗 ${display.avgMs || 0}ms`;
+  const sub = `${ssidLabel} | 在线率 ${rate} | 正常均耗 ${okAvgMs}ms`;
 
   const lines = [
-    `触发 ${display.total} 次（定时 ${display.cronRuns || 0} / 切网 ${display.netChangeRuns || 0}）`,
-    `成功 ${display.ok} 次 | 掉线 ${display.drop} 次 | 重试救回 ${display.retryRecovered || 0} 次`,
-    `时段：${display.firstRun || "-"} ~ ${display.lastRun || "-"}（当前状态：${stateStatus}）`,
+    `触发 ${display.total} 次（定时 ${display.cronRuns || 0} / 切网 ${display.netChangeRuns || 0}），成功 ${display.ok}，掉线 ${display.drop}${
+      display.dropEpisodes ? `（${display.dropEpisodes} 波）` : ""
+    }`,
   ];
 
+  const rescueParts = [];
+  if (display.retryRecovered) rescueParts.push(`重试救回 ${display.retryRecovered}`);
+  if (display.crossChecked) rescueParts.push(`交叉兜底 ${display.crossChecked}`);
+  lines.push(
+    `时段：${display.firstRun || "-"} ~ ${display.lastRun || "-"}（当前 ${stateStatus}${
+      rescueParts.length ? ` | ${rescueParts.join("，")}` : ""
+    }）`
+  );
+
+  const cats = display.dropCategories || {};
+  const catLabels = [
+    ["portal", "认证拦截"],
+    ["tls", "TLS劫持"],
+    ["dns", "DNS超时"],
+    ["biz", "业务失败"],
+    ["guard", "脚本超时"],
+    ["other", "其他"],
+  ]
+    .filter(([k]) => Number(cats[k] || 0) > 0)
+    .map(([k, label]) => `${label}${cats[k]}`);
+  if (catLabels.length > 0) {
+    lines.push(`掉线归因：${catLabels.join(" / ")}`);
+  }
+
+  if (display.dropHours && typeof display.dropHours === "object") {
+    const hourEntries = Object.keys(display.dropHours)
+      .sort()
+      .map((h) => `${h}点(${display.dropHours[h]})`);
+    if (hourEntries.length > 0) {
+      lines.push(`掉线时段：${hourEntries.slice(0, 6).join(" ")}`);
+    }
+  }
+
   if (Array.isArray(display.recentDrops) && display.recentDrops.length > 0) {
-    const dropSummary = display.recentDrops
-      .slice(-3)
-      .map((d) => `${d.t} ${d.r}`)
+    const brief = display.recentDrops
+      .slice(-2)
+      .map((item) => `${item.t} ${String(item.r || "").slice(0, 34)}`)
       .join("；");
-    lines.push(`最近掉线：${dropSummary}`);
+    lines.push(`最近：${brief}`);
   }
 
   if (isToday && display.prevDay && display.prevDay.date) {
     const p = display.prevDay;
-    lines.push(`昨日(${p.date})：${p.ok}/${p.total} 次成功，掉线 ${p.drop} 次`);
+    lines.push(`昨日(${p.date})：${p.ok}/${p.total} 成功，掉线 ${p.drop} 次`);
   }
 
   const body = lines.join("\n");
   console.log(`[WiFi保活日报]\n${title}\n${sub}\n${body}`);
+  if (Array.isArray(display.recentDrops) && display.recentDrops.length > 0) {
+    console.log(
+      `[WiFi保活日报-全部最近掉线]\n${display.recentDrops
+        .map((x) => `${x.t} [${x.s}] (${x.c || "other"}) ${x.r}`)
+        .join("\n")}`
+    );
+  }
   sendNotification(title, sub, body);
-  return { title, sub, body };
 }
 
 function sendNotification(title, subtitle, body, attach) {
@@ -424,7 +532,6 @@ function resolveRedirectUrl(baseUrl, target) {
   const m = baseUrl.match(/^(https?:)\/\/([^/?#]+)/i);
   if (!m) return "";
   if (t.startsWith("//")) return `${m[1]}${t}`;
-  // 相对路径（如 /ac_portal/...）仅在原请求本身就是 IP 地址时才拼接，避免把探测域名拼成死链覆盖 2.2.2.2 兜底
   if (t.startsWith("/") && isIpHost(baseUrl)) {
     return `${m[1]}//${m[2]}${t}`;
   }
@@ -447,7 +554,6 @@ function looksLikePortalTarget(target) {
 function extractHtmlPortalRedirect(baseUrl, html) {
   if (!html || typeof html !== "string") return { detected: false, redirectUrl: "" };
 
-  // 1. 深信服专属特征：直接匹配 /ac_portal/
   if (/\/ac_portal\//i.test(html)) {
     const urlMatch = html.match(/https?:\/\/[^\s"'<>]*\/ac_portal\/[^\s"'<>]*/i);
     return {
@@ -456,7 +562,6 @@ function extractHtmlPortalRedirect(baseUrl, html) {
     };
   }
 
-  // 2. <meta http-equiv="refresh" ...>（兼容属性任意顺序和单/双引号）
   const metaTagMatch = html.match(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/i);
   if (metaTagMatch) {
     const contentMatch = metaTagMatch[0].match(/content\s*=\s*["']([^"']+)["']/i);
@@ -471,7 +576,6 @@ function extractHtmlPortalRedirect(baseUrl, html) {
     }
   }
 
-  // 3. JS 跳转（仅对短门户劫持页 < 8KB 或目标明显为认证页生效，避免误杀正常自定义网页）
   const jsMatch = html.match(
     /(?:window|top|self|document)?(?:\.(?:top|self))?\.?location(?:\.href)?\s*=\s*["']([^"']+)["']|location\.(?:replace|assign)\(\s*["']([^"']+)["']\s*\)/i
   );
@@ -495,17 +599,36 @@ function formatErrorSummary(error) {
   if (descMatch) {
     return descMatch[1].trim();
   }
-  return s.replace(/^HTTPClient request failed with error:\s*/i, "").slice(0, 80);
+  return s.replace(/^HTTPClient request failed with error:\s*/i, "").slice(0, 72);
 }
 
-function evaluateResponse(checkUrl, error, response, data) {
+function classifyError(error) {
+  const s = String(error || "");
+  if (TLS_ERR_RE.test(s)) return { category: "tls", label: "疑似深信服 TLS 证书劫持（未认证）" };
+  if (DNS_ERR_RE.test(s)) return { category: "dns", label: `DNS/连接超时（${formatErrorSummary(s)}）` };
+  return { category: "other", label: `请求失败（${formatErrorSummary(s)}）` };
+}
+
+function isStrictRobotsTextOk(resp, data) {
+  const status = Number((resp && (resp.status || resp.statusCode)) || 0);
+  if (status !== 200) return false;
+  const ct = getHeaderCaseInsensitive(resp && resp.headers, "content-type");
+  if (/text\/html/i.test(ct)) return false;
+  const body = typeof data === "string" ? data : "";
+  if (!body || /<\s*(?:!doctype|html|head|body|script)\b/i.test(body)) return false;
+  return true;
+}
+
+function evaluateResponse(checkUrl, error, response, data, strictPlainText) {
   if (error) {
+    const cls = classifyError(error);
     return {
       ok: false,
-      retryable: true,
+      retryable: cls.category !== "tls",
+      category: cls.category,
       redirectUrl: "",
       status: 0,
-      reason: `请求失败（${formatErrorSummary(error)}）`,
+      reason: cls.label,
     };
   }
 
@@ -517,6 +640,7 @@ function evaluateResponse(checkUrl, error, response, data) {
     return {
       ok: false,
       retryable: false,
+      category: "portal",
       redirectUrl,
       status,
       reason: location
@@ -530,12 +654,14 @@ function evaluateResponse(checkUrl, error, response, data) {
 
   if (lowerPath.includes("generate_204")) {
     if (status === 204) {
-      return { ok: true, retryable: false, redirectUrl: "", status, reason: "HTTP 204" };
+      return { ok: true, retryable: false, category: "", redirectUrl: "", status, reason: "HTTP 204" };
     }
     const hijack = extractHtmlPortalRedirect(checkUrl, bodyText);
+    const retryable = status === 0 || status >= 500;
     return {
       ok: false,
-      retryable: false,
+      retryable,
+      category: hijack.detected ? "portal" : retryable ? "other" : "portal",
       redirectUrl: hijack.redirectUrl,
       status,
       reason: hijack.redirectUrl
@@ -549,11 +675,26 @@ function evaluateResponse(checkUrl, error, response, data) {
     return {
       ok: false,
       retryable: false,
+      category: "portal",
       redirectUrl: htmlHijack.redirectUrl,
       status,
       reason: htmlHijack.redirectUrl
         ? `检测到认证页跳转（HTTP ${status} -> ${htmlHijack.redirectUrl}）`
         : `检测到认证页跳转（HTTP ${status}）`,
+    };
+  }
+
+  if (strictPlainText) {
+    if (isStrictRobotsTextOk(response, data)) {
+      return { ok: true, retryable: false, category: "", redirectUrl: "", status, reason: "HTTP 200" };
+    }
+    return {
+      ok: false,
+      retryable: status === 0 || status >= 500,
+      category: status === 200 ? "portal" : "biz",
+      redirectUrl: "",
+      status,
+      reason: `文本校验未通过（HTTP ${status}，疑似拦截页）`,
     };
   }
 
@@ -565,11 +706,12 @@ function evaluateResponse(checkUrl, error, response, data) {
       /<title>\s*Success\s*<\/title>/i.test(bodyText) &&
       /<body[^>]*>\s*Success\s*<\/body>/i.test(bodyText);
     if (isAppleSuccess) {
-      return { ok: true, retryable: false, redirectUrl: "", status, reason: "HTTP 200 (Apple Success)" };
+      return { ok: true, retryable: false, category: "", redirectUrl: "", status, reason: "HTTP 200 (Apple Success)" };
     }
     return {
       ok: false,
       retryable: false,
+      category: "portal",
       redirectUrl: "",
       status,
       reason: `疑似跳回认证页（HTTP ${status}，非标准 Apple 连通页）`,
@@ -577,12 +719,14 @@ function evaluateResponse(checkUrl, error, response, data) {
   }
 
   if (status >= 200 && status < 300) {
-    return { ok: true, retryable: false, redirectUrl: "", status, reason: `HTTP ${status}` };
+    return { ok: true, retryable: false, category: "", redirectUrl: "", status, reason: `HTTP ${status}` };
   }
 
+  const retryable = status === 0 || status >= 500;
   return {
     ok: false,
-    retryable: status >= 500,
+    retryable,
+    category: "biz",
     redirectUrl: "",
     status,
     reason: `连通性异常（HTTP ${status}）`,
@@ -600,96 +744,41 @@ function getResponseBytes(resp, data) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
-function sendHttp(rawUrl, forceDirect, timeoutMs, cb) {
-  const opts = {
-    url: rawUrl,
-    timeout: timeoutMs,
-    "auto-redirect": false,
-    "auto-cookie": false,
-    headers: {
-      "User-Agent": BROWSER_UA,
-      "Cache-Control": "no-cache, no-store, max-age=0",
-      Pragma: "no-cache",
-      Connection: "close",
-    },
-  };
-  if (forceDirect) {
-    opts.node = "DIRECT";
+function pickDistinct(list, count, excludeNames) {
+  const excluded = new Set(excludeNames || []);
+  const pool = list.filter((item) => !excluded.has(item.name));
+  for (let i = pool.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = pool[i];
+    pool[i] = pool[j];
+    pool[j] = tmp;
   }
-
-  let settled = false;
-  function safeCb(err, resp, data) {
-    if (settled) return;
-    settled = true;
-    cb(err, resp, data);
-  }
-
-  try {
-    $httpClient.get(opts, (err, resp, data) => {
-      try {
-        safeCb(err, resp, data);
-      } catch (e) {
-        console.log(`[WiFi保活] 回调内部异常: ${e}`);
-      }
-    });
-  } catch (e) {
-    safeCb(String(e), null, "");
-  }
-}
-
-function pickRandom(list) {
-  return list[Math.floor(Math.random() * list.length)];
-}
-
-function runParallel(tasks, onComplete) {
-  if (!tasks.length) return onComplete([]);
-  const results = new Array(tasks.length);
-  let remaining = tasks.length;
-
-  tasks.forEach((task, idx) => {
-    sendHttp(task.url, task.forceDirect, FOLLOWUP_TIMEOUT_MS, (err, resp, data) => {
-      const status = Number((resp && (resp.status || resp.statusCode)) || 0);
-      const bytes = getResponseBytes(resp, data);
-      const bodyText = typeof data === "string" ? data : "";
-      const hijack = !err ? extractHtmlPortalRedirect(task.url, bodyText) : { detected: false, redirectUrl: "" };
-      const ok = !err && status >= 200 && status < 300 && !hijack.detected;
-
-      const sizeStr = bytes > 0 ? `(${bytes >= 1024 ? `${(bytes / 1024).toFixed(1)}KB` : `${bytes}B`})` : "";
-      const summary = err
-        ? `${task.label}:ERR`
-        : `${task.label}:${status}${hijack.detected ? "(劫持)" : sizeStr}`;
-
-      results[idx] = {
-        label: task.label,
-        isDirectBusiness: Boolean(task.isDirectBusiness),
-        ok,
-        redirectUrl: hijack.redirectUrl || "",
-        summary,
-      };
-
-      remaining -= 1;
-      if (remaining === 0) {
-        onComplete(results);
-      }
-    });
-  });
+  return pool.slice(0, count);
 }
 
 (function main() {
   const startedAt = Date.now();
   let doneCalled = false;
-  let guardTimer = null;
+  let lockToken = 0;
+  let activeContext = null;
+
+  function releaseLockIfOwned() {
+    if (!lockToken) return;
+    try {
+      const latest = loadState();
+      if (Number(latest.inFlightAt) === lockToken) {
+        latest.inFlightAt = 0;
+        saveState(latest);
+      }
+    } catch (_) {
+      // ignore
+    }
+    lockToken = 0;
+  }
 
   function finish() {
     if (doneCalled) return;
     doneCalled = true;
-    if (guardTimer && typeof clearTimeout === "function") {
-      try {
-        clearTimeout(guardTimer);
-      } catch (_) {
-        // ignore
-      }
-    }
     try {
       $done();
     } catch (_) {
@@ -697,18 +786,214 @@ function runParallel(tasks, onComplete) {
     }
   }
 
-  try {
-    guardTimer = setTimeout(() => {
-      console.log("[WiFi保活] 执行接近超时上限，强制结束");
-      finish();
-    }, HARD_GUARD_MS);
+  function onFatalError(err) {
+    console.log(`[WiFi保活] 致命异常: ${err}`);
+    releaseLockIfOwned();
+    finish();
+  }
 
+  function remainingBudgetMs() {
+    return Math.max(0, HARD_GUARD_MS - (Date.now() - startedAt));
+  }
+
+  function sendHttp(rawUrl, forceDirect, timeoutMs, cb) {
+    const safeTimeout = Math.max(1200, Math.min(timeoutMs, remainingBudgetMs() - 600));
+    const opts = {
+      url: rawUrl,
+      timeout: safeTimeout,
+      "auto-redirect": false,
+      "auto-cookie": false,
+      headers: {
+        "User-Agent": BROWSER_UA,
+        "Cache-Control": "no-cache, no-store, max-age=0",
+        Pragma: "no-cache",
+        Connection: "close",
+      },
+    };
+    if (forceDirect) {
+      opts.node = "DIRECT";
+    }
+
+    let settled = false;
+    function safeCb(err, resp, data) {
+      if (settled || doneCalled) return;
+      settled = true;
+      try {
+        cb(err, resp, data);
+      } catch (e) {
+        onFatalError(e);
+      }
+    }
+
+    try {
+      $httpClient.get(opts, (err, resp, data) => safeCb(err, resp, data));
+    } catch (e) {
+      safeCb(String(e), null, "");
+    }
+  }
+
+  function runParallel(tasks, timeoutMs, onComplete) {
+    if (!tasks.length) return onComplete([]);
+    const results = new Array(tasks.length);
+    let remaining = tasks.length;
+
+    tasks.forEach((task, idx) => {
+      sendHttp(task.url, task.forceDirect, timeoutMs, (err, resp, data) => {
+        const evalRes = evaluateResponse(task.url, err, resp, data, Boolean(task.strictPlainText));
+        const bytes = getResponseBytes(resp, data);
+        const sizeStr =
+          bytes > 0 ? `(${bytes >= 1024 ? `${(bytes / 1024).toFixed(1)}KB` : `${bytes}B`})` : "";
+        const summary = err
+          ? `${task.label}:ERR`
+          : `${task.label}:${evalRes.status}${evalRes.ok ? sizeStr : `(${evalRes.category || "异常"})`}`;
+
+        results[idx] = {
+          label: task.label,
+          name: task.name || "",
+          isDirectBusiness: Boolean(task.isDirectBusiness),
+          isHttpBackup: Boolean(task.isHttpBackup),
+          evalRes,
+          ok: evalRes.ok,
+          redirectUrl: evalRes.redirectUrl || "",
+          summary,
+        };
+
+        remaining -= 1;
+        if (remaining === 0) {
+          onComplete(results);
+        }
+      });
+    });
+  }
+
+  function settleAndFinish({
+    args,
+    targetSsids,
+    currentSsid,
+    networkKey,
+    ssidLabel,
+    triggerLabel,
+    isNetworkChanged,
+    probeStartedAt,
+    finalOk,
+    finalReason,
+    finalRedirectUrl,
+    dropCategory,
+    retryRecovered,
+    crossChecked,
+    extraSummaries,
+  }) {
+    // 结算前二次校验实时 SSID：若探测途中已离开目标 WiFi，直接放弃，不记假掉线也不弹窗
+    if (targetSsids.length > 0) {
+      const liveSsid = getCurrentSsid();
+      if (!liveSsid || !targetSsids.includes(liveSsid)) {
+        console.log(`[WiFi保活] 探测期间已离开目标 WiFi（当前：${liveSsid || "无WiFi"}），放弃本次结算。`);
+        releaseLockIfOwned();
+        return finish();
+      }
+    }
+
+    const finishTime = Date.now();
+    const elapsedMs = Math.max(0, finishTime - probeStartedAt);
+    const latestPrev = loadState();
+    const isSameNetwork = latestPrev.networkKey === networkKey;
+    const isStateFresh =
+      latestPrev.updatedAt && finishTime - Number(latestPrev.updatedAt) <= STATE_TTL_MS;
+    const wasOfflineHere = latestPrev.status === "offline" && isSameNetwork && isStateFresh;
+    const isFirstDrop = !finalOk && !wasOfflineHere;
+
+    const extraText = extraSummaries.length > 0 ? ` | ${extraSummaries.join(", ")}` : "";
+    const metaTag = `${triggerLabel}/${args.mode}/${args.route}/${elapsedMs}ms`;
+
+    if (finalOk) {
+      console.log(`[WiFi保活] 在线正常 (${ssidLabel}) [${metaTag}] - ${finalReason}${extraText}`);
+
+      if (args.notifyMode === "verbose") {
+        sendNotification(
+          "WiFi 保活调试 - 在线",
+          `${ssidLabel} (${metaTag})`,
+          `${finalReason}${extraText}`
+        );
+      } else if (wasOfflineHere && args.notifyMode === "smart") {
+        sendNotification("WiFi 保活已恢复", ssidLabel, `网络连接已恢复正常（${finalReason}）。`);
+      }
+
+      saveState({
+        status: "online",
+        lastNotifyAt: 0,
+        lastRunAt: finishTime,
+        inFlightAt: 0,
+        ssid: currentSsid,
+        networkKey,
+        updatedAt: finishTime,
+      });
+      lockToken = 0;
+    } else {
+      console.log(`[WiFi保活] 检测到掉线 (${ssidLabel}) [${metaTag}] [${dropCategory}] - ${finalReason}`);
+
+      const prevNotifyAt = wasOfflineHere ? Number(latestPrev.lastNotifyAt || 0) : 0;
+      const cooldownPassed = finishTime - prevNotifyAt >= NOTIFY_COOLDOWN_MS;
+
+      let shouldNotify = false;
+      if (args.notifyMode === "verbose") {
+        shouldNotify = true;
+      } else if (args.notifyMode === "smart") {
+        shouldNotify = isFirstDrop || cooldownPassed;
+      } else if (args.notifyMode === "drop_only") {
+        shouldNotify = isFirstDrop;
+      }
+
+      let nextLastNotifyAt = prevNotifyAt;
+      if (shouldNotify) {
+        const targetPortalUrl = finalRedirectUrl || args.portalUrl || "";
+        const attach = targetPortalUrl ? { openUrl: targetPortalUrl } : undefined;
+        const tip = targetPortalUrl
+          ? `${finalReason}，点击通知可直接打开认证页登录。`
+          : `${finalReason}，请重新打开认证页面登录。`;
+        const title = args.notifyMode === "verbose" ? "WiFi 保活调试 - 掉线" : "WiFi 认证可能已掉线";
+        const sub = args.notifyMode === "verbose" ? `${ssidLabel} (${metaTag})` : ssidLabel;
+        sendNotification(title, sub, tip, attach);
+        nextLastNotifyAt = finishTime;
+      }
+
+      saveState({
+        status: "offline",
+        lastNotifyAt: nextLastNotifyAt,
+        lastRunAt: finishTime,
+        inFlightAt: 0,
+        ssid: currentSsid,
+        networkKey,
+        updatedAt: finishTime,
+      });
+      lockToken = 0;
+    }
+
+    recordDailyStats({
+      ts: finishTime,
+      ssid: currentSsid,
+      isNetworkChanged,
+      ok: finalOk,
+      isFirstDrop,
+      retryRecovered: Boolean(retryRecovered),
+      crossChecked: Boolean(crossChecked),
+      dropCategory: finalOk ? "" : dropCategory || "other",
+      elapsedMs,
+      reason: finalReason,
+    });
+
+    finish();
+  }
+
+  try {
     const args = parseArgs();
     const scriptName = typeof $script !== "undefined" && $script && $script.name ? String($script.name) : "";
+
+    // 同步日报分支：无需挂硬超时定时器
     if (scriptName.includes("日报")) {
       showDailyReport(args);
       return finish();
     }
+
     const isNetworkChanged = scriptName.includes("切网");
     const triggerLabel = isNetworkChanged ? "切网" : "定时";
 
@@ -717,7 +1002,29 @@ function runParallel(tasks, onComplete) {
       return finish();
     }
 
+    // 仅对异步探测任务挂载硬超时兜底，且首行检查 doneCalled 防 Loon clearTimeout 不可靠
+    setTimeout(() => {
+      if (doneCalled) return;
+      console.log("[WiFi保活] 执行触达硬超时兜底，执行安全收尾。");
+      if (activeContext && lockToken) {
+        settleAndFinish({
+          ...activeContext,
+          finalOk: false,
+          finalReason: "探测链路全部超时（触达脚本硬超时兜底）",
+          finalRedirectUrl: "",
+          dropCategory: "guard",
+          retryRecovered: false,
+          crossChecked: false,
+          extraSummaries: [],
+        });
+      } else {
+        releaseLockIfOwned();
+        finish();
+      }
+    }, HARD_GUARD_MS);
+
     function runAfterDelay() {
+      if (doneCalled) return;
       try {
         const now = Date.now();
         const currentSsid = getCurrentSsid();
@@ -729,16 +1036,30 @@ function runParallel(tasks, onComplete) {
           : [];
 
         const prev = loadState();
+        const hasActiveLock = Boolean(prev.inFlightAt && now - Number(prev.inFlightAt) < INFLIGHT_LOCK_MS);
 
         if (targetSsids.length > 0) {
           if (!currentSsid) {
+            // 切回 5G / 断开 WiFi 时清理陈旧的 offline 状态（不破坏在途锁）
+            if (prev.status === "offline" && !hasActiveLock) {
+              saveState({
+                status: "unknown",
+                lastNotifyAt: 0,
+                lastRunAt: prev.lastRunAt || 0,
+                inFlightAt: 0,
+                ssid: "",
+                networkKey: "",
+                updatedAt: now,
+              });
+            }
             console.log(
-              "[WiFi保活] 未获取到当前 WiFi SSID，已跳过。请检查系统定位服务是否已授权 Loon，或将插件目标 SSID 留空。"
+              "[WiFi保活] 未获取到当前 WiFi SSID（蜂窝网络或未授权定位），已跳过。"
             );
             return finish();
           }
+
           if (!targetSsids.includes(currentSsid)) {
-            if (prev.status === "offline") {
+            if (prev.status === "offline" && !hasActiveLock) {
               saveState({
                 status: "unknown",
                 lastNotifyAt: 0,
@@ -759,29 +1080,29 @@ function runParallel(tasks, onComplete) {
         const networkKey = currentSsid || "__NO_SSID__";
         const ssidLabel = currentSsid ? `WiFi: ${currentSsid}` : "当前网络";
 
-        // 并发互斥锁：防止 cron 与 network-changed 同时跑、双弹通知
-        if (prev.inFlightAt && now - Number(prev.inFlightAt) < INFLIGHT_LOCK_MS) {
+        if (hasActiveLock) {
           console.log("[WiFi保活] 已有检测任务正在执行，跳过本次重复触发。");
           return finish();
         }
 
-        // 切网防抖（25s）
+        // 切网防抖（25s）：但处于 offline 状态时豁免防抖，让用户重新认证后立即验证恢复！
         if (
           isNetworkChanged &&
+          prev.status !== "offline" &&
           prev.networkKey === networkKey &&
           prev.lastRunAt &&
           now - Number(prev.lastRunAt) < NETWORK_CHANGE_DEBOUNCE_MS
         ) {
-          console.log(`[WiFi保活] 切网事件防抖跳过（距上次检测不足 ${NETWORK_CHANGE_DEBOUNCE_MS / 1000}s）。`);
+          console.log(`[WiFi保活] 切网事件防抖跳过（距上次在线检测不足 ${NETWORK_CHANGE_DEBOUNCE_MS / 1000}s）。`);
           return finish();
         }
 
-        // 立即落盘并发锁
+        lockToken = now;
         saveState({
           status: prev.status || "unknown",
           lastNotifyAt: prev.lastNotifyAt || 0,
           lastRunAt: prev.lastRunAt || 0,
-          inFlightAt: now,
+          inFlightAt: lockToken,
           ssid: prev.ssid || currentSsid,
           networkKey: prev.networkKey || networkKey,
           updatedAt: prev.updatedAt || now,
@@ -791,206 +1112,334 @@ function runParallel(tasks, onComplete) {
         const forceDirectPrimary = args.route === "DIRECT" || args.route === "BOTH";
         const primaryUrl = args.customUrl || PRIMARY_PROBE_URL;
 
-        function executeProbe(attempt) {
-          sendHttp(primaryUrl, forceDirectPrimary, PRIMARY_TIMEOUT_MS, (err, resp, data) => {
-            const result = evaluateResponse(primaryUrl, err, resp, data);
+        activeContext = {
+          args,
+          targetSsids,
+          currentSsid,
+          networkKey,
+          ssidLabel,
+          triggerLabel,
+          isNetworkChanged,
+          probeStartedAt,
+        };
 
-            if (!result.ok && result.retryable && attempt === 1) {
-              console.log(
-                `[WiFi保活] 首次探测遇到网络波动（${result.reason}），${RETRY_DELAY_MS}ms 后重试 1 次...`
-              );
-              return setTimeout(() => executeProbe(2), RETRY_DELAY_MS);
-            }
+        // 首次探测
+        sendHttp(primaryUrl, forceDirectPrimary, PRIMARY_TIMEOUT_MS, (err, resp, data) => {
+          const primaryRes = evaluateResponse(primaryUrl, err, resp, data, false);
 
-            // 跨园区/单域容错：非 custom 模式下，若主探针仅因网络/DNS 失败（非明确 302/劫持），
-            // 交叉直连测一次随机国内 HTTPS 站；若直连 HTTPS 正常 200，说明网络在线，避免误报！
-            if (!result.ok && result.retryable && !args.customUrl && args.mode !== "custom") {
-              const backup = pickRandom(REFRESH_HTTPS_POOL);
-              return sendHttp(backup.url, forceDirectPrimary, FOLLOWUP_TIMEOUT_MS, (bErr, bResp, bData) => {
-                const bEval = evaluateResponse(backup.url, bErr, bResp, bData);
-                if (bEval.ok) {
-                  console.log(
-                    `[WiFi保活] 主探针异常（${result.reason}），但直连交叉校验(${backup.name})正常 ${bEval.reason}，判定在线`
-                  );
-                  return continueAfterPrimary(
-                    {
-                      ok: true,
-                      retryable: false,
-                      redirectUrl: "",
-                      status: bEval.status,
-                      reason: `主探针超时，交叉直连(${backup.name}) ${bEval.reason}`,
-                    },
-                    true,
-                    attempt
-                  );
+          // 1) 主探针明确成功 -> 进入常规后续保活/校验流程
+          if (primaryRes.ok) {
+            return runNormalFollowUps(primaryRes, false, false);
+          }
+
+          // 2) 主探针捕获明确认证重定向 / HTML 劫持 / TLS 劫持 -> 立刻告警，不浪费时间重试
+          if (!primaryRes.retryable) {
+            return settleAndFinish({
+              ...activeContext,
+              finalOk: false,
+              finalReason: primaryRes.reason,
+              finalRedirectUrl: primaryRes.redirectUrl,
+              dropCategory: primaryRes.category || "portal",
+              retryRecovered: false,
+              crossChecked: false,
+              extraSummaries: [],
+            });
+          }
+
+          // 3) 主探针遇到可重试网络/DNS 波动 -> 等待 800ms
+          console.log(
+            `[WiFi保活] 主探针遇到波动（${primaryRes.reason}），${RETRY_DELAY_MS}ms 后启动并发交叉验证...`
+          );
+
+          setTimeout(() => {
+            if (doneCalled) return;
+
+            // custom 模式：仅重试 customUrl 一次
+            if (args.customUrl || args.mode === "custom") {
+              return sendHttp(primaryUrl, forceDirectPrimary, FALLBACK_TIMEOUT_MS, (e2, r2, d2) => {
+                const retryRes = evaluateResponse(primaryUrl, e2, r2, d2, false);
+                if (retryRes.ok) {
+                  return runNormalFollowUps(retryRes, true, false);
                 }
-                return continueAfterPrimary(result, false, attempt);
+                return settleAndFinish({
+                  ...activeContext,
+                  finalOk: false,
+                  finalReason: retryRes.reason,
+                  finalRedirectUrl: retryRes.redirectUrl,
+                  dropCategory: retryRes.category || "other",
+                  retryRecovered: false,
+                  crossChecked: false,
+                  extraSummaries: [],
+                });
               });
             }
 
-            continueAfterPrimary(result, false, attempt);
+            // 非 custom 模式：并发发 3 路（备用明文 HTTP-80 204 抓动态 302 + 2 个不同大厂 HTTPS 严格文本校验）
+            const backupBiz = pickDistinct(REFRESH_HTTPS_POOL, 2);
+            const rescueTasks = [
+              {
+                label: "备用204",
+                url: BACKUP_HTTP_PROBE_URL,
+                forceDirect: forceDirectPrimary,
+                isHttpBackup: true,
+                strictPlainText: false,
+              },
+              ...backupBiz.map((item) => ({
+                label: `交叉(${item.name})`,
+                name: item.name,
+                url: item.url,
+                forceDirect: forceDirectPrimary,
+                isDirectBusiness: true,
+                strictPlainText: true,
+              })),
+            ];
+
+            runParallel(rescueTasks, FALLBACK_TIMEOUT_MS, (resList) => {
+              const httpBackup = resList.find((x) => x.isHttpBackup);
+              const bizBackups = resList.filter((x) => x.isDirectBusiness);
+              const summaries = resList.map((x) => x.summary);
+
+              // 只要备用明文 HTTP-80 抓到明确的 302 / HTML 认证页劫持 -> 100% 掉线，保留动态跳转 URL！
+              if (httpBackup && !httpBackup.ok && httpBackup.evalRes.category === "portal") {
+                return settleAndFinish({
+                  ...activeContext,
+                  finalOk: false,
+                  finalReason: httpBackup.evalRes.reason,
+                  finalRedirectUrl: httpBackup.redirectUrl,
+                  dropCategory: "portal",
+                  retryRecovered: false,
+                  crossChecked: false,
+                  extraSummaries: summaries,
+                });
+              }
+
+              const bizOkCount = bizBackups.filter((x) => x.ok).length;
+              const httpOk = Boolean(httpBackup && httpBackup.ok);
+
+              // 在线判定：备用 204 通过且至少 1 个业务 HTTPS 文本通过，或者 2 个不同大厂 HTTPS 文本全部通过
+              if ((httpOk && bizOkCount >= 1) || bizOkCount >= 2) {
+                const routeText = forceDirectPrimary ? "直连" : "规则";
+                const rescuedRes = {
+                  ok: true,
+                  reason: `主探针波动，并发${routeText}交叉校验通过`,
+                  redirectUrl: "",
+                };
+                // 已经完成了真实 HTTPS 业务续活，仅在 route=BOTH 且预算充足时补发代理 204
+                if (args.route === "BOTH" && remainingBudgetMs() >= 3500) {
+                  return runParallel(
+                    [
+                      {
+                        label: "代理保活",
+                        url: PROXY_PROBE_URL,
+                        forceDirect: false,
+                        isDirectBusiness: false,
+                        strictPlainText: false,
+                      },
+                    ],
+                    FOLLOWUP_TIMEOUT_MS,
+                    (proxyRes) => {
+                      settleAndFinish({
+                        ...activeContext,
+                        finalOk: true,
+                        finalReason: rescuedRes.reason,
+                        finalRedirectUrl: "",
+                        dropCategory: "",
+                        retryRecovered: false,
+                        crossChecked: true,
+                        extraSummaries: [...summaries, ...proxyRes.map((p) => p.summary)],
+                      });
+                    }
+                  );
+                }
+
+                return settleAndFinish({
+                  ...activeContext,
+                  finalOk: true,
+                  finalReason: rescuedRes.reason,
+                  finalRedirectUrl: "",
+                  dropCategory: "",
+                  retryRecovered: false,
+                  crossChecked: true,
+                  extraSummaries: summaries,
+                });
+              }
+
+              // 全部交叉校验均未通过 -> 提炼最精确的掉线原因（优先展示 TLS 证书劫持 / 明确重定向）
+              const tlsHit = bizBackups.find((x) => x.evalRes && x.evalRes.category === "tls");
+              const portalHit = resList.find((x) => x.evalRes && x.evalRes.category === "portal");
+              let bestReason = primaryRes.reason;
+              let bestCategory = primaryRes.category || "dns";
+              let bestRedirect = "";
+
+              if (portalHit) {
+                bestReason = portalHit.evalRes.reason;
+                bestCategory = "portal";
+                bestRedirect = portalHit.redirectUrl || "";
+              } else if (tlsHit) {
+                bestReason = tlsHit.evalRes.reason;
+                bestCategory = "tls";
+              } else if (primaryRes.category === "dns") {
+                bestReason = `全域名 DNS/连接超时（${summaries.join(", ")}）`;
+                bestCategory = "dns";
+              }
+
+              return settleAndFinish({
+                ...activeContext,
+                finalOk: false,
+                finalReason: bestReason,
+                finalRedirectUrl: bestRedirect,
+                dropCategory: bestCategory,
+                retryRecovered: false,
+                crossChecked: false,
+                extraSummaries: summaries,
+              });
+            });
+          }, RETRY_DELAY_MS);
+        });
+
+        function runNormalFollowUps(primaryRes, retryRecovered, crossChecked) {
+          const followUpTasks = [];
+          let firstPickedName = "";
+
+          if (args.mode === "standard") {
+            const [picked] = pickDistinct(REFRESH_HTTPS_POOL, 1);
+            firstPickedName = picked.name;
+            followUpTasks.push({
+              label: `HTTPS续活(${picked.name})`,
+              name: picked.name,
+              url: picked.url,
+              forceDirect: forceDirectPrimary,
+              isDirectBusiness: forceDirectPrimary,
+              strictPlainText: true,
+            });
+          } else if (args.mode === "burst") {
+            const [picked] = pickDistinct(REFRESH_HTTPS_POOL, 1);
+            firstPickedName = picked.name;
+            followUpTasks.push({
+              label: `文本(${picked.name})`,
+              name: picked.name,
+              url: picked.url,
+              forceDirect: forceDirectPrimary,
+              isDirectBusiness: forceDirectPrimary,
+              strictPlainText: true,
+            });
+            BURST_STATIC_URLS.forEach((item) => {
+              followUpTasks.push({
+                label: item.name,
+                name: item.name,
+                url: item.url,
+                forceDirect: forceDirectPrimary,
+                isDirectBusiness: forceDirectPrimary,
+                strictPlainText: false,
+              });
+            });
+          }
+
+          if (args.route === "BOTH") {
+            followUpTasks.push({
+              label: "代理保活",
+              url: PROXY_PROBE_URL,
+              forceDirect: false,
+              isDirectBusiness: false,
+              strictPlainText: false,
+            });
+          }
+
+          runParallel(followUpTasks, FOLLOWUP_TIMEOUT_MS, (extraResults) => {
+            const directBizTasks = extraResults.filter((r) => r.isDirectBusiness);
+            const allDirectBizFailed =
+              directBizTasks.length > 0 && directBizTasks.every((r) => !r.ok);
+
+            // standard 模式下单域业务请求失败：为防单一站点偶发波动误报，若预算充足补测另一个大厂
+            if (args.mode === "standard" && allDirectBizFailed && remainingBudgetMs() >= 3800) {
+              const [second] = pickDistinct(REFRESH_HTTPS_POOL, 1, [firstPickedName]);
+              if (second) {
+                return runParallel(
+                  [
+                    {
+                      label: `复检(${second.name})`,
+                      name: second.name,
+                      url: second.url,
+                      forceDirect: forceDirectPrimary,
+                      isDirectBusiness: forceDirectPrimary,
+                      strictPlainText: true,
+                    },
+                  ],
+                  FOLLOWUP_TIMEOUT_MS,
+                  (secondRes) => {
+                    const combined = [...extraResults, ...secondRes];
+                    const secondOk = secondRes.some((r) => r.ok);
+                    if (secondOk) {
+                      return settleAndFinish({
+                        ...activeContext,
+                        finalOk: true,
+                        finalReason: primaryRes.reason,
+                        finalRedirectUrl: "",
+                        dropCategory: "",
+                        retryRecovered,
+                        crossChecked: true,
+                        extraSummaries: combined.map((r) => r.summary),
+                      });
+                    }
+                    const tlsHit = combined.find((r) => r.isDirectBusiness && r.evalRes.category === "tls");
+                    const redirectHit = combined.find((r) => r.redirectUrl);
+                    return settleAndFinish({
+                      ...activeContext,
+                      finalOk: false,
+                      finalReason: tlsHit
+                        ? tlsHit.evalRes.reason
+                        : `主探针放行但直连双域业务均失败（${combined.filter((r) => r.isDirectBusiness).map((r) => r.summary).join(", ")}）`,
+                      finalRedirectUrl: redirectHit ? redirectHit.redirectUrl : "",
+                      dropCategory: tlsHit ? "tls" : "biz",
+                      retryRecovered: false,
+                      crossChecked: false,
+                      extraSummaries: combined.map((r) => r.summary),
+                    });
+                  }
+                );
+              }
+            }
+
+            if (allDirectBizFailed) {
+              const tlsHit = directBizTasks.find((r) => r.evalRes.category === "tls");
+              const redirectHit = directBizTasks.find((r) => r.redirectUrl);
+              return settleAndFinish({
+                ...activeContext,
+                finalOk: false,
+                finalReason: tlsHit
+                  ? tlsHit.evalRes.reason
+                  : `主探针放行但直连业务全部失败（${directBizTasks.map((r) => r.summary).join(", ")}）`,
+                finalRedirectUrl: redirectHit ? redirectHit.redirectUrl : "",
+                dropCategory: tlsHit ? "tls" : "biz",
+                retryRecovered: false,
+                crossChecked: false,
+                extraSummaries: extraResults.map((r) => r.summary),
+              });
+            }
+
+            return settleAndFinish({
+              ...activeContext,
+              finalOk: true,
+              finalReason: primaryRes.reason,
+              finalRedirectUrl: "",
+              dropCategory: "",
+              retryRecovered,
+              crossChecked,
+              extraSummaries: extraResults.map((r) => r.summary),
+            });
           });
         }
-
-        function continueAfterPrimary(result, alreadyRefreshedDirect, attempt) {
-            const followUpTasks = [];
-            if (result.ok) {
-              if (args.mode === "standard" && !alreadyRefreshedDirect) {
-                const picked = pickRandom(REFRESH_HTTPS_POOL);
-                followUpTasks.push({
-                  label: `HTTPS续活(${picked.name})`,
-                  url: picked.url,
-                  forceDirect: forceDirectPrimary,
-                  isDirectBusiness: forceDirectPrimary,
-                });
-              } else if (args.mode === "burst") {
-                if (!alreadyRefreshedDirect) {
-                  const picked = pickRandom(REFRESH_HTTPS_POOL);
-                  followUpTasks.push({
-                    label: `文本(${picked.name})`,
-                    url: picked.url,
-                    forceDirect: forceDirectPrimary,
-                    isDirectBusiness: forceDirectPrimary,
-                  });
-                }
-                BURST_STATIC_URLS.forEach((item) => {
-                  followUpTasks.push({
-                    label: item.name,
-                    url: item.url,
-                    forceDirect: forceDirectPrimary,
-                    isDirectBusiness: forceDirectPrimary,
-                  });
-                });
-              }
-
-              if (args.route === "BOTH") {
-                followUpTasks.push({
-                  label: "代理保活",
-                  url: PROXY_PROBE_URL,
-                  forceDirect: false,
-                  isDirectBusiness: false,
-                });
-              }
-            }
-
-            runParallel(followUpTasks, (extraResults) => {
-              const finishTime = Date.now();
-              const elapsedMs = finishTime - probeStartedAt;
-
-              // 白名单盲区校验：若主 204 放行，但直连业务 HTTPS 全部失败，仍判为掉线！
-              const directBizTasks = extraResults.filter((r) => r.isDirectBusiness);
-              let finalOk = result.ok;
-              let finalReason = result.reason;
-              let finalRedirectUrl = result.redirectUrl || "";
-
-              if (finalOk && directBizTasks.length > 0 && directBizTasks.every((r) => !r.ok)) {
-                finalOk = false;
-                finalReason = `主探针放行但直连业务全部失败（${directBizTasks.map((r) => r.summary).join(", ")}）`;
-                const foundRedirect = directBizTasks.find((r) => r.redirectUrl);
-                if (foundRedirect) finalRedirectUrl = foundRedirect.redirectUrl;
-              }
-
-              const latestPrev = loadState();
-              const isSameNetwork = latestPrev.networkKey === networkKey;
-              const isStateFresh =
-                latestPrev.updatedAt && finishTime - Number(latestPrev.updatedAt) <= STATE_TTL_MS;
-              const wasOfflineHere = latestPrev.status === "offline" && isSameNetwork && isStateFresh;
-
-              const extraText =
-                extraResults.length > 0 ? ` | ${extraResults.map((r) => r.summary).join(", ")}` : "";
-              const metaTag = `${triggerLabel}/${args.mode}/${args.route}/${elapsedMs}ms`;
-
-              if (finalOk) {
-                console.log(`[WiFi保活] 在线正常 (${ssidLabel}) [${metaTag}] - ${finalReason}${extraText}`);
-
-                if (args.notifyMode === "verbose") {
-                  sendNotification(
-                    "WiFi 保活调试 - 在线",
-                    `${ssidLabel} (${metaTag})`,
-                    `${finalReason}${extraText}`
-                  );
-                } else if (wasOfflineHere && args.notifyMode === "smart") {
-                  sendNotification("WiFi 保活已恢复", ssidLabel, `网络连接已恢复正常（${finalReason}）。`);
-                }
-
-                saveState({
-                  status: "online",
-                  lastNotifyAt: 0,
-                  lastRunAt: finishTime,
-                  inFlightAt: 0,
-                  ssid: currentSsid,
-                  networkKey,
-                  updatedAt: finishTime,
-                });
-              } else {
-                console.log(`[WiFi保活] 检测到掉线 (${ssidLabel}) [${metaTag}] - ${finalReason}`);
-
-                const isFirstDrop = !wasOfflineHere;
-                const prevNotifyAt = wasOfflineHere ? Number(latestPrev.lastNotifyAt || 0) : 0;
-                const cooldownPassed = finishTime - prevNotifyAt >= NOTIFY_COOLDOWN_MS;
-
-                let shouldNotify = false;
-                if (args.notifyMode === "verbose") {
-                  shouldNotify = true;
-                } else if (args.notifyMode === "smart") {
-                  shouldNotify = isFirstDrop || cooldownPassed;
-                } else if (args.notifyMode === "drop_only") {
-                  shouldNotify = isFirstDrop;
-                }
-
-                let nextLastNotifyAt = prevNotifyAt;
-                if (shouldNotify) {
-                  const targetPortalUrl = finalRedirectUrl || args.portalUrl || "";
-                  const attach = targetPortalUrl ? { openUrl: targetPortalUrl } : undefined;
-                  const tip = targetPortalUrl
-                    ? `${finalReason}，点击通知可直接打开认证页登录。`
-                    : `${finalReason}，请重新打开认证页面登录。`;
-                  const title = args.notifyMode === "verbose" ? "WiFi 保活调试 - 掉线" : "WiFi 认证可能已掉线";
-                  const sub = args.notifyMode === "verbose" ? `${ssidLabel} (${metaTag})` : ssidLabel;
-                  sendNotification(title, sub, tip, attach);
-                  nextLastNotifyAt = finishTime;
-                }
-
-                saveState({
-                  status: "offline",
-                  lastNotifyAt: nextLastNotifyAt,
-                  lastRunAt: finishTime,
-                  inFlightAt: 0,
-                  ssid: currentSsid,
-                  networkKey,
-                  updatedAt: finishTime,
-                });
-              }
-
-              recordDailyStats({
-                ts: finishTime,
-                ssid: currentSsid,
-                isNetworkChanged,
-                ok: finalOk,
-                retried: attempt > 1 || alreadyRefreshedDirect,
-                elapsedMs,
-                reason: finalReason,
-              });
-
-              finish();
-            });
-        }
-
-        executeProbe(1);
       } catch (e) {
-        console.log(`[WiFi保活] 执行异常: ${e}`);
-        finish();
+        onFatalError(e);
       }
     }
 
-    // 切网先等 3s 让 DHCP/SSID 收敛；定时任务加 1~4s 随机抖动避免整点信标特征
     const initialDelay = isNetworkChanged
       ? NETWORK_CHANGE_DELAY_MS
       : CRON_JITTER_MIN_MS + Math.floor(Math.random() * (CRON_JITTER_MAX_MS - CRON_JITTER_MIN_MS));
 
     setTimeout(runAfterDelay, initialDelay);
   } catch (e) {
-    console.log(`[WiFi保活] 未捕获异常: ${e}`);
-    finish();
+    onFatalError(e);
   }
 })();
